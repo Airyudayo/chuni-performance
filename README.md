@@ -18,7 +18,7 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
 ## Installation
 1. Run `install.bat`:
    ```bat
-   install.bat "D:\CHUNITHM Mate\bin"
+   install.bat "path\to\chunithm\bin"
    ```
    This copies `chuni_perf_x86.dll` and `chuni_perf.ini` into your `bin` folder, backs up `launch.bat` to `launch.bat.bak`, and appends `-k chuni_perf_x86.dll` after `-k chusanhook_x86.dll`.
 2. Launch `launch.bat` (or `launch_fast.bat`) **as Administrator**.
