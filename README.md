@@ -1,4 +1,4 @@
-# CHUNITHM Performance & Resolution Patch (`chuni_perf_x86.dll`)
+# CHUNITHM Performance & Resolution Patch
 
 A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`)** designed for sub-1080p monitors and low-end / integrated GPUs (e.g. `1366x768`, `1280x720`, Intel HD Graphics). Works without modifying `chusanApp.exe`.
 
