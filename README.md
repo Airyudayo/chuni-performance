@@ -11,7 +11,7 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
   - `skip_3d_min_prims=500`: Automatically skips heavy 3D stage/BG draws across **all songs** while keeping notes, yellow hold notes, slide ribbons, and 2D UI intact.
   - `skip_add_min_prims=16`: Skips heavy additive particle bursts (e.g. gold note bursts) while protecting `0x2C2FC540` (slide ribbons & yellow hold note body).
   - `skip_ps_hashes` / `skip_add_ps_hashes`: Optional per-shader skip lists using bytecode FNV-1a hashes.
-- **Custom FPS Cap & >60 FPS on 60Hz Monitors (`max_fps`):** Uses a `timeBeginPeriod(1)` + QPC frame pacer, disables VSync when `max_fps > 60` or `0`, and spoofs `IDirect3D9` / `EnumDisplaySettingsA` refresh rates so 120 FPS mode works on 60Hz screens.
+- **Auto / Custom FPS Cap (`max_fps`):** Defaults to `auto`, matching your monitor's refresh rate (`60` FPS on 60Hz, `120` FPS on 120Hz, `144` FPS on 144Hz, fallback `60`). Also supports forcing >60 FPS on 60Hz monitors via `timeBeginPeriod(1)` + QPC frame pacer and `IDirect3D9` / `EnumDisplaySettingsA` refresh rate spoofing.
 - **CPU Priority Boost:** `high_priority=1` sets `chusanApp.exe` to `HIGH_PRIORITY_CLASS`.
 - **Zero-Setup Auto Config:** Automatically creates `chuni_perf.ini` with full commented defaults on first DLL injection — no installer script required.
 - **In-Game Overlays & Hotkeys:** Top-left color-coded FPS counter (`show_fps=1`) and click-through English OSD toast notifications for hotkeys (`hotkeys=1`).
@@ -22,7 +22,7 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
    ```bat
    inject_x86 -w -k chusanhook_x86.dll -k chuni_perf_x86.dll chusanApp.exe
    ```
-3. Launch the game **as Administrator**. `chuni_perf.ini` will be **automatically created** on first run.
+3. Launch the game normally. `chuni_perf.ini` will be **automatically created** on first run.
 
 *(Tip: Using `-w` instead of `-d` in `inject_x86` avoids debugger pauses and reduces micro-stutter on low-end CPUs.)*
 
@@ -53,17 +53,17 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
 | `high_priority` | `1` | Raise `chusanApp.exe` to `HIGH_PRIORITY_CLASS` |
 | `perf_log` | `1` | Periodically log FPS / frame-time stats to `chuni_perf.log` (`0` to avoid disk I/O during gameplay) |
 | `show_fps` | `1` | Show top-left live FPS overlay (`FPS: 60.0 (16.7ms)`) |
-| `max_fps` | `120` | Custom FPS cap (`0` = unlimited, or `60`/`75`/`90`/`120`/`144`) |
+| `max_fps` | `auto` | `auto` = match monitor refresh rate (`60` on 60Hz, `120` on 120Hz, fallback `60`); `0` = unlimited; or explicit cap (`60`/`75`/`90`/`120`/`144`) |
 | `hotkeys` | `1` | Enable in-game hotkeys and English OSD toast notifications |
 | `skip_ps_hashes` | *(preset)* | Comma-separated FNV-1a pixel shader hashes to skip completely |
 | `skip_add_ps_hashes` | `0xF6FB0152` | Comma-separated hashes to skip only when using additive blending |
 
 ## Important Notes for 120 FPS on 60Hz Monitors
-1. Run `launch.bat` / `launch_fast.bat` **as Administrator** (prevents `ERROR 4105` from `amdaemon.exe`).
-2. In `segatools.ini`, set **both** `dipsw2=0` (120 FPS) **and** `dipsw3=0` (SP). Using `dipsw2=0` with `dipsw3=1` (CVT) will crash / trigger Error 3401.
-3. In `config_sp.json`, set `"emoney": { "enable": false }` and `"high_baudrate": false` if you don't have SP eMoney / high-baud Aime hardware.
+1. In `segatools.ini`, set **both** `dipsw2=0` (120 FPS) **and** `dipsw3=0` (SP). Using `dipsw2=0` with `dipsw3=1` (CVT) will crash / trigger Error 3401.
+2. In `config_sp.json`, set `"emoney": { "enable": false }` and `"high_baudrate": false` if you don't have SP eMoney / high-baud Aime hardware.
+3. **Administrator note:** Only if you encounter **`ERROR 4105`** from `amdaemon.exe` when enabling 120 FPS SP mode, run `launch.bat` / `launch_fast.bat` **as Administrator**.
 4. Keep `max_fps=120` on 60Hz monitors — leaving it uncapped can cause the game to run at double speed.
-5. To revert to standard 60 FPS CVT mode: set `dipsw2=1` and `dipsw3=1` in `segatools.ini`, and `max_fps=60` in `chuni_perf.ini`.
+5. To revert to standard 60 FPS CVT mode: set `dipsw2=1` and `dipsw3=1` in `segatools.ini`, and `max_fps=60` (or `auto`) in `chuni_perf.ini`.
 
 ## Hotkeys
 - **`F7`**: Toggle 3D BG filter (`skip_3d_min_prims`)
