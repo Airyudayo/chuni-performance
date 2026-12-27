@@ -17,22 +17,12 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
 - **In-Game Overlays & Hotkeys:** Top-left color-coded FPS counter (`show_fps=1`) and click-through English OSD toast notifications for hotkeys (`hotkeys=1`).
 
 ## Installation
-
-### Option 1: Direct DLL Injection (No `.bat` Installer Needed)
 1. Copy `chuni_perf_x86.dll` into your CHUNITHM `bin` folder (next to `chusanApp.exe`).
 2. Add `-k chuni_perf_x86.dll` **after** `-k chusanhook_x86.dll` in your launch command:
    ```bat
    inject_x86 -w -k chusanhook_x86.dll -k chuni_perf_x86.dll chusanApp.exe
    ```
 3. Launch the game **as Administrator**. `chuni_perf.ini` will be **automatically created** on first run.
-
-### Option 2: Automated Installer (`install.bat`)
-1. Run:
-   ```bat
-   install.bat "D:\CHUNITHM Mate\bin"
-   ```
-   This copies `chuni_perf_x86.dll` and `chuni_perf.ini` into your `bin` folder, backs up `launch.bat` to `launch.bat.bak`, and appends `-k chuni_perf_x86.dll` after `-k chusanhook_x86.dll`.
-2. Launch `launch.bat` (or `launch_fast.bat`) **as Administrator**.
 
 *(Tip: Using `-w` instead of `-d` in `inject_x86` avoids debugger pauses and reduces micro-stutter on low-end CPUs.)*
 
@@ -88,5 +78,5 @@ build.bat "C:\path\to\gcc.exe"
 ```
 
 ## Uninstall
-1. Delete `chuni_perf_x86.dll` (and optionally `chuni_perf.ini`, `chuni_perf.log`, `chuni_passes.log`).
-2. Rename `launch.bat.bak` back to `launch.bat`.
+1. Remove `-k chuni_perf_x86.dll` from your launch command.
+2. Delete `chuni_perf_x86.dll` (and optionally `chuni_perf.ini`, `chuni_perf.log`, `chuni_passes.log`).
