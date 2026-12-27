@@ -66,7 +66,7 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
 5. To revert to standard 60 FPS CVT mode: set `dipsw2=1` and `dipsw3=1` in `segatools.ini`, and `max_fps=60` (or `auto`) in `chuni_perf.ini`.
 
 ## Hotkeys
-- **`F6`**: Toggle the Steam-style FPS overlay (`show_fps`)
+- **`F6`**: Toggle the FPS overlay (`show_fps`)
 - **`F7`**: Toggle 3D BG filter (`skip_3d_min_prims`)
 - **`F8`**: Reset filters (`BG=ON`, `Bloom=ON`, `Hold/Slide=ON`)
 - **`F9`**: Run a 3-second Peak-Frame scan and save the heaviest frame's pass/shader report to `chuni_passes.log`
