@@ -14,7 +14,7 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
 - **Auto / Custom FPS Cap (`max_fps`):** Defaults to `auto`, matching your monitor's refresh rate (`60` FPS on 60Hz, `120` FPS on 120Hz, `144` FPS on 144Hz, fallback `60`). Also supports forcing >60 FPS on 60Hz monitors via `timeBeginPeriod(1)` + QPC frame pacer and `IDirect3D9` / `EnumDisplaySettingsA` refresh rate spoofing.
 - **CPU Priority Boost:** `high_priority=1` sets `chusanApp.exe` to `HIGH_PRIORITY_CLASS`.
 - **Zero-Setup Auto Config:** Automatically creates `chuni_perf.ini` with full commented defaults on first DLL injection — no installer script required.
-- **In-Game Overlays & Hotkeys:** Top-left color-coded FPS counter (`show_fps=1`) and click-through English OSD toast notifications for hotkeys (`hotkeys=1`).
+- **Steam-Style In-Game Overlay & Notifications:** Compact top-left strip showing `FPS` (`avg`, `↓min`, `↑max`, dual green/red polyline graph), `CPU` (`%`, peak `%`, `GHz`), and `GPU` (`%`) — visible **only** when the game window is focused. Bottom-right dark accent toast notifications for hotkeys (`F6`–`F10`).
 
 ## Installation
 1. Copy `chuni_perf_x86.dll` into your CHUNITHM `bin` folder (next to `chusanApp.exe`).
@@ -66,6 +66,7 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
 5. To revert to standard 60 FPS CVT mode: set `dipsw2=1` and `dipsw3=1` in `segatools.ini`, and `max_fps=60` (or `auto`) in `chuni_perf.ini`.
 
 ## Hotkeys
+- **`F6`**: Toggle the Steam-style FPS overlay (`show_fps`)
 - **`F7`**: Toggle 3D BG filter (`skip_3d_min_prims`)
 - **`F8`**: Reset filters (`BG=ON`, `Bloom=ON`, `Hold/Slide=ON`)
 - **`F9`**: Run a 3-second Peak-Frame scan and save the heaviest frame's pass/shader report to `chuni_passes.log`
