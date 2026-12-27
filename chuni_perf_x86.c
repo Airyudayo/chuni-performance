@@ -158,23 +158,54 @@ static UINT g_cur_ps_bytes = 0;
 /* 0 = idle, >0 = remaining frames to scan for peak frame */
 static int g_capture_frames_left = 0;
 static int g_capturing_frame = 0;
-static int g_prev_f7 = 0, g_prev_f8 = 0, g_prev_f9 = 0, g_prev_f10 = 0;
+static int g_prev_f6 = 0, g_prev_f7 = 0, g_prev_f8 = 0, g_prev_f9 = 0, g_prev_f10 = 0;
 
 /* In-game OSD toast notification */
 static HWND g_osd_hwnd = NULL;
+static char g_osd_tag[16] = {0};
 static char g_osd_text[160] = {0};
+static COLORREF g_osd_accent = RGB(124, 202, 124);
 static DWORD g_osd_expire_tick = 0;
 static CRITICAL_SECTION g_osd_cs;
 static int g_osd_cs_init = 0;
 static HFONT g_osd_font = NULL;
 
-/* Top-left live FPS counter overlay */
+/* Top-left live Steam-style performance overlay */
+#define FPS_HIST_LEN 54
+#define STAT_HIST_LEN 30 /* 30 * 500ms = 15s rolling peak window */
+
 static HWND g_fps_hwnd = NULL;
-static char g_fps_text[48] = "FPS: --";
-static volatile LONG g_fps_color_state = 2; /* 2=green, 1=yellow, 0=red */
 static double g_fps_disp_sum = 0.0;
+static double g_fps_disp_min_ms = 9999.0;
+static double g_fps_disp_max_ms = 0.0;
 static int g_fps_disp_count = 0;
 static DWORD g_fps_last_update = 0;
+
+/* Ring buffer of recent FPS & frametime-spike samples (protected by g_osd_cs) */
+static int g_fps_cur = 0;
+static int g_fps_min_recent = 0;
+static int g_fps_max_recent = 0;
+static float g_fps_hist[FPS_HIST_LEN];
+static float g_ms_hist[FPS_HIST_LEN];
+static int g_fps_hist_pos = 0;
+static int g_fps_hist_count = 0;
+
+/* Rolling CPU / GPU telemetry (updated in osd_thread timer) */
+static int g_cpu_cur = 0;
+static int g_cpu_peak = 0;
+static int g_cpu_hist[STAT_HIST_LEN];
+static int g_cpu_hist_pos = 0;
+static int g_cpu_hist_count = 0;
+static double g_cpu_ghz_cur = 0.0;
+static double g_cpu_ghz_peak = 0.0;
+static double g_cpu_ghz_hist[STAT_HIST_LEN];
+static int g_gpu_cur = -1; /* -1 = unavailable */
+
+/* Steam-style fonts */
+static HFONT g_ov_font_reg = NULL;
+static HFONT g_ov_font_bold = NULL;
+static HFONT g_ov_font_tiny = NULL;
+static HFONT g_ov_font_unit = NULL;
 
 /* Tracked blend states */
 static DWORD g_rs_alpha_blend = 0;
@@ -419,6 +450,7 @@ static void write_default_ini(const char *ini_path) {
         "max_fps=auto\r\n"
         "\r\n"
         "; 1 = enable live hotkeys + English OSD toast:\r\n"
+        ";     F6  = toggle FPS overlay\r\n"
         ";     F7  = toggle 3D BG filter (skip_3d_min_prims)\r\n"
         ";     F8  = reset BG, Bloom, and Hold/Slide to ON\r\n"
         ";     F9  = 3-second Peak-Frame scan -> chuni_passes.log (shows Blend + PS_Hash)\r\n"
@@ -576,8 +608,35 @@ static void compute_target_rect(int bb_w, int bb_h) {
 }
 
 /* -------------------------------------------------------------------------
- * In-Game OSD Toast
+ * In-Game Steam-style OSD Toast (bottom-right inside game window)
  * ------------------------------------------------------------------------- */
+static int is_game_focused(void) {
+    if (!g_game_hwnd || !IsWindow(g_game_hwnd)) return 0;
+    if (IsIconic(g_game_hwnd) || !IsWindowVisible(g_game_hwnd)) return 0;
+    return (GetForegroundWindow() == g_game_hwnd);
+}
+
+static void get_game_screen_rect(RECT *out) {
+    if (g_game_hwnd && IsWindow(g_game_hwnd)) {
+        RECT cr = {0};
+        if (GetClientRect(g_game_hwnd, &cr)) {
+            POINT tl = { cr.left, cr.top };
+            POINT br = { cr.right, cr.bottom };
+            ClientToScreen(g_game_hwnd, &tl);
+            ClientToScreen(g_game_hwnd, &br);
+            out->left = tl.x;
+            out->top = tl.y;
+            out->right = br.x;
+            out->bottom = br.y;
+            return;
+        }
+    }
+    out->left = 0;
+    out->top = 0;
+    out->right = GetSystemMetrics(SM_CXSCREEN);
+    out->bottom = GetSystemMetrics(SM_CYSCREEN);
+}
+
 static void osd_show(const char *fmt, ...) {
     char buf[160];
     va_list ap;
@@ -585,10 +644,33 @@ static void osd_show(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
+    char tag[16] = {0};
+    const char *msg = buf;
+    if (buf[0] == '[') {
+        const char *rb = strchr(buf, ']');
+        if (rb && (rb - buf) < (int)sizeof(tag) - 1) {
+            size_t tlen = (size_t)(rb - buf - 1);
+            memcpy(tag, buf + 1, tlen);
+            tag[tlen] = '\0';
+            msg = rb + 1;
+            while (*msg == ' ') msg++;
+        }
+    }
+
+    COLORREF accent = RGB(228, 214, 140); /* Steam yellow default */
+    if (strstr(msg, "DISABLED") || strstr(msg, "OFF")) {
+        accent = RGB(214, 128, 122);      /* Steam coral-red */
+    } else if (strstr(msg, "ENABLED") || strstr(msg, "ON") || strstr(msg, "saved")) {
+        accent = RGB(124, 202, 124);      /* Steam mint-green */
+    }
+
     if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
-    strncpy(g_osd_text, buf, sizeof(g_osd_text) - 1);
+    strncpy(g_osd_tag, tag, sizeof(g_osd_tag) - 1);
+    g_osd_tag[sizeof(g_osd_tag) - 1] = '\0';
+    strncpy(g_osd_text, msg, sizeof(g_osd_text) - 1);
     g_osd_text[sizeof(g_osd_text) - 1] = '\0';
-    g_osd_expire_tick = GetTickCount() + 2600;
+    g_osd_accent = accent;
+    g_osd_expire_tick = GetTickCount() + 2400;
     if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
 
     if (g_osd_hwnd && IsWindow(g_osd_hwnd)) {
@@ -596,49 +678,138 @@ static void osd_show(const char *fmt, ...) {
     }
 }
 
+static void render_toast(HWND hwnd, HDC dst_dc) {
+    char tag[16], text[160];
+    COLORREF accent;
+    if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
+    strncpy(tag, g_osd_tag, sizeof(tag) - 1);
+    tag[sizeof(tag) - 1] = '\0';
+    strncpy(text, g_osd_text, sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+    accent = g_osd_accent;
+    if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
+
+    if (!tag[0] && !text[0]) {
+        ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+
+    wchar_t wtag[24] = {0}, wtext[180] = {0};
+    if (tag[0]) MultiByteToWideChar(CP_UTF8, 0, tag, -1, wtag, 24);
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, wtext, 180);
+
+    HFONT f_bold = g_ov_font_bold ? g_ov_font_bold : g_osd_font;
+    HFONT f_reg  = g_ov_font_reg  ? g_ov_font_reg  : g_osd_font;
+
+    HDC mem_dc = CreateCompatibleDC(dst_dc);
+    const int H = 26;
+    const int accent_w = 3;
+    int tw = accent_w + 9;
+    if (wtag[0]) {
+        SelectObject(mem_dc, f_bold);
+        SIZE sz = {0};
+        GetTextExtentPoint32W(mem_dc, wtag, (int)wcslen(wtag), &sz);
+        tw += sz.cx + 8;
+    }
+    if (wtext[0]) {
+        SelectObject(mem_dc, f_reg);
+        SIZE sz = {0};
+        GetTextExtentPoint32W(mem_dc, wtext, (int)wcslen(wtext), &sz);
+        tw += sz.cx;
+    }
+    tw += 10;
+    if (tw < 120) tw = 120;
+    if (tw > 520) tw = 520;
+
+    RECT gr = {0};
+    get_game_screen_rect(&gr);
+    int px = gr.right - tw - 12;
+    int py = gr.bottom - H - 12;
+    RECT wr = {0};
+    GetWindowRect(hwnd, &wr);
+    if (wr.left != px || wr.top != py || (wr.right - wr.left) != tw || (wr.bottom - wr.top) != H) {
+        SetWindowPos(hwnd, HWND_TOPMOST, px, py, tw, H, SWP_NOACTIVATE);
+    }
+
+    HBITMAP bmp = CreateCompatibleBitmap(dst_dc, tw, H);
+    HBITMAP old_bmp = (HBITMAP)SelectObject(mem_dc, bmp);
+
+    RECT rc = { 0, 0, tw, H };
+    HBRUSH bg = CreateSolidBrush(RGB(12, 13, 16));
+    FillRect(mem_dc, &rc, bg);
+    DeleteObject(bg);
+
+    /* Subtle dark frame */
+    HBRUSH brd = CreateSolidBrush(RGB(44, 50, 58));
+    FrameRect(mem_dc, &rc, brd);
+    DeleteObject(brd);
+
+    /* Crisp Steam-style left accent bar */
+    RECT arc = { 0, 0, accent_w, H };
+    HBRUSH ab = CreateSolidBrush(accent);
+    FillRect(mem_dc, &arc, ab);
+    DeleteObject(ab);
+
+    SetBkMode(mem_dc, TRANSPARENT);
+    int x = accent_w + 9;
+    if (wtag[0]) {
+        SelectObject(mem_dc, f_bold);
+        SetTextColor(mem_dc, accent);
+        SIZE sz = {0};
+        int len = (int)wcslen(wtag);
+        GetTextExtentPoint32W(mem_dc, wtag, len, &sz);
+        TextOutW(mem_dc, x, (H - sz.cy) / 2, wtag, len);
+        x += sz.cx + 8;
+    }
+    if (wtext[0]) {
+        SelectObject(mem_dc, f_reg);
+        SetTextColor(mem_dc, RGB(236, 240, 244));
+        SIZE sz = {0};
+        int len = (int)wcslen(wtext);
+        GetTextExtentPoint32W(mem_dc, wtext, len, &sz);
+        TextOutW(mem_dc, x, (H - sz.cy) / 2, wtext, len);
+    }
+
+    BitBlt(dst_dc, 0, 0, tw, H, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
 static LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-
-        HBRUSH bg = CreateSolidBrush(RGB(20, 24, 34));
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg);
-
-        HBRUSH border = CreateSolidBrush(RGB(80, 180, 255));
-        FrameRect(hdc, &rc, border);
-        DeleteObject(border);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(245, 248, 255));
-        if (g_osd_font) SelectObject(hdc, g_osd_font);
-
-        char text[160];
-        if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
-        strncpy(text, g_osd_text, sizeof(text) - 1);
-        text[sizeof(text) - 1] = '\0';
-        if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
-
-        RECT tr = rc;
-        tr.left += 12;
-        tr.right -= 12;
-        DrawTextA(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        render_toast(hwnd, hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_APP + 1:
-        SetWindowPos(hwnd, HWND_TOPMOST, 12, g_cfg.show_fps ? 46 : 12, 480, 38,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(hwnd, NULL, TRUE);
-        SetTimer(hwnd, 1, 200, NULL);
-        return 0;
-    case WM_TIMER:
-        if ((int)(GetTickCount() - g_osd_expire_tick) >= 0) {
+    case WM_APP + 1: {
+        int has_text = 0;
+        if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
+        has_text = (g_osd_tag[0] || g_osd_text[0]) && ((int)(g_osd_expire_tick - GetTickCount()) > 0);
+        if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
+
+        if (is_game_focused() && has_text) {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(hwnd, NULL, FALSE);
+            SetTimer(hwnd, 1, 120, NULL);
+        } else {
             KillTimer(hwnd, 1);
             ShowWindow(hwnd, SW_HIDE);
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (!is_game_focused() || (int)(GetTickCount() - g_osd_expire_tick) >= 0) {
+            KillTimer(hwnd, 1);
+            ShowWindow(hwnd, SW_HIDE);
+            if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
+            g_osd_tag[0] = '\0';
+            g_osd_text[0] = '\0';
+            if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
         }
         return 0;
     case WM_ERASEBKGND:
@@ -647,45 +818,475 @@ static LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcA(hwnd, msg, wParam, lParam);
 }
 
+/* -------------------------------------------------------------------------
+ * Steam-style Performance Telemetry (CPU%, CPU GHz, GPU%)
+ * All queries run on osd_thread timer (zero overhead in Present hook).
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    ULONG Number;
+    ULONG MaxMhz;
+    ULONG CurrentMhz;
+    ULONG MhzLimit;
+    ULONG MaxIdleState;
+    ULONG CurrentIdleState;
+} PROC_POWER_INFO_MIN;
+
+typedef LONG (WINAPI *PFN_CallNtPowerInfo)(int, PVOID, ULONG, PVOID, ULONG);
+static PFN_CallNtPowerInfo g_pfn_nt_power = NULL;
+static int g_cpu_count = 1;
+static ULONGLONG g_prev_idle = 0, g_prev_kernel = 0, g_prev_user = 0;
+static int g_cpu_init_done = 0;
+
+/* Minimal PDH dynamic types for GPU Engine utilization */
+typedef HANDLE PDH_HQUERY_T;
+typedef HANDLE PDH_HCOUNTER_T;
+typedef struct {
+    DWORD CStatus;
+    union {
+        LONG longValue;
+        double doubleValue;
+        LONGLONG largeValue;
+        LPCSTR AnsiStringValue;
+        LPCWSTR WideStringValue;
+    };
+} PDH_FMT_VAL_T;
+typedef struct {
+    LPSTR szName;
+    PDH_FMT_VAL_T FmtValue;
+} PDH_FMT_ITEM_A_T;
+
+typedef LONG (WINAPI *PFN_PdhOpenQueryA)(LPCSTR, DWORD_PTR, PDH_HQUERY_T *);
+typedef LONG (WINAPI *PFN_PdhAddEnglishCounterA)(PDH_HQUERY_T, LPCSTR, DWORD_PTR, PDH_HCOUNTER_T *);
+typedef LONG (WINAPI *PFN_PdhCollectQueryData)(PDH_HQUERY_T);
+typedef LONG (WINAPI *PFN_PdhGetFmtArrayA)(PDH_HCOUNTER_T, DWORD, LPDWORD, LPDWORD, PDH_FMT_ITEM_A_T *);
+
+static PDH_HQUERY_T g_pdh_query = NULL;
+static PDH_HCOUNTER_T g_pdh_gpu_counter = NULL;
+static PFN_PdhCollectQueryData g_pfn_pdh_collect = NULL;
+static PFN_PdhGetFmtArrayA g_pfn_pdh_array = NULL;
+static BYTE *g_pdh_buf = NULL;
+static DWORD g_pdh_buf_sz = 0;
+static int g_pdh_init_tried = 0;
+
+static void init_telemetry(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    g_cpu_count = (si.dwNumberOfProcessors > 0) ? (int)si.dwNumberOfProcessors : 1;
+
+    HMODULE pp = LoadLibraryA("powrprof.dll");
+    if (pp) {
+        g_pfn_nt_power = (PFN_CallNtPowerInfo)(void *)GetProcAddress(pp, "CallNtPowerInformation");
+    }
+
+    FILETIME ftIdle, ftKernel, ftUser;
+    if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
+        g_prev_idle = ((ULONGLONG)ftIdle.dwHighDateTime << 32) | ftIdle.dwLowDateTime;
+        g_prev_kernel = ((ULONGLONG)ftKernel.dwHighDateTime << 32) | ftKernel.dwLowDateTime;
+        g_prev_user = ((ULONGLONG)ftUser.dwHighDateTime << 32) | ftUser.dwLowDateTime;
+        g_cpu_init_done = 1;
+    }
+
+    if (!g_pdh_init_tried) {
+        g_pdh_init_tried = 1;
+        HMODULE pdh = LoadLibraryA("pdh.dll");
+        if (pdh) {
+            PFN_PdhOpenQueryA pOpen = (PFN_PdhOpenQueryA)(void *)GetProcAddress(pdh, "PdhOpenQueryA");
+            PFN_PdhAddEnglishCounterA pAdd = (PFN_PdhAddEnglishCounterA)(void *)GetProcAddress(pdh, "PdhAddEnglishCounterA");
+            g_pfn_pdh_collect = (PFN_PdhCollectQueryData)(void *)GetProcAddress(pdh, "PdhCollectQueryData");
+            g_pfn_pdh_array = (PFN_PdhGetFmtArrayA)(void *)GetProcAddress(pdh, "PdhGetFormattedCounterArrayA");
+            if (pOpen && pAdd && g_pfn_pdh_collect && g_pfn_pdh_array) {
+                if (pOpen(NULL, 0, &g_pdh_query) == 0) {
+                    /* English counter works regardless of Windows UI language */
+                    if (pAdd(g_pdh_query, "\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &g_pdh_gpu_counter) == 0) {
+                        g_pfn_pdh_collect(g_pdh_query); /* prime first sample */
+                    } else {
+                        g_pdh_gpu_counter = NULL;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void sample_telemetry(void) {
+    /* CPU usage % via GetSystemTimes */
+    FILETIME ftIdle, ftKernel, ftUser;
+    if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
+        ULONGLONG idle = ((ULONGLONG)ftIdle.dwHighDateTime << 32) | ftIdle.dwLowDateTime;
+        ULONGLONG kernel = ((ULONGLONG)ftKernel.dwHighDateTime << 32) | ftKernel.dwLowDateTime;
+        ULONGLONG user = ((ULONGLONG)ftUser.dwHighDateTime << 32) | ftUser.dwLowDateTime;
+        if (g_cpu_init_done) {
+            ULONGLONG d_idle = idle - g_prev_idle;
+            ULONGLONG d_total = (kernel - g_prev_kernel) + (user - g_prev_user);
+            if (d_total > 0) {
+                double busy = (double)(d_total - (d_idle <= d_total ? d_idle : d_total)) * 100.0 / (double)d_total;
+                int pct = (int)(busy + 0.5);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                g_cpu_cur = pct;
+            }
+        }
+        g_prev_idle = idle;
+        g_prev_kernel = kernel;
+        g_prev_user = user;
+        g_cpu_init_done = 1;
+    }
+
+    /* CPU clock GHz via CallNtPowerInformation(ProcessorInformation=11) */
+    if (g_pfn_nt_power) {
+        int n = (g_cpu_count > 64) ? 64 : g_cpu_count;
+        PROC_POWER_INFO_MIN info[64];
+        memset(info, 0, sizeof(info));
+        if (g_pfn_nt_power(11, NULL, 0, info, (ULONG)(n * (int)sizeof(PROC_POWER_INFO_MIN))) == 0) {
+            ULONG max_mhz = 0;
+            for (int i = 0; i < n; i++) {
+                if (info[i].CurrentMhz > max_mhz) max_mhz = info[i].CurrentMhz;
+            }
+            if (max_mhz > 0) {
+                g_cpu_ghz_cur = (double)max_mhz / 1000.0;
+            }
+        }
+    }
+
+    /* Rolling 15s peaks for CPU% and GHz */
+    g_cpu_hist[g_cpu_hist_pos] = g_cpu_cur;
+    g_cpu_ghz_hist[g_cpu_hist_pos] = g_cpu_ghz_cur;
+    g_cpu_hist_pos = (g_cpu_hist_pos + 1) % STAT_HIST_LEN;
+    if (g_cpu_hist_count < STAT_HIST_LEN) g_cpu_hist_count++;
+    int pcpu = 0;
+    double pghz = 0.0;
+    for (int i = 0; i < g_cpu_hist_count; i++) {
+        if (g_cpu_hist[i] > pcpu) pcpu = g_cpu_hist[i];
+        if (g_cpu_ghz_hist[i] > pghz) pghz = g_cpu_ghz_hist[i];
+    }
+    g_cpu_peak = pcpu;
+    g_cpu_ghz_peak = pghz;
+
+    /* GPU 3D engine utilization % via PDH */
+    if (g_pdh_query && g_pdh_gpu_counter && g_pfn_pdh_collect && g_pfn_pdh_array) {
+        if (g_pfn_pdh_collect(g_pdh_query) == 0) {
+            DWORD buf_sz = g_pdh_buf_sz;
+            DWORD count = 0;
+            LONG st = g_pfn_pdh_array(g_pdh_gpu_counter, 0x00000200 /* PDH_FMT_DOUBLE */,
+                                      &buf_sz, &count, (PDH_FMT_ITEM_A_T *)g_pdh_buf);
+            if (st == (LONG)0x800007D2 /* PDH_MORE_DATA */ || (g_pdh_buf == NULL && buf_sz > 0)) {
+                free(g_pdh_buf);
+                g_pdh_buf = (BYTE *)malloc(buf_sz + 64);
+                g_pdh_buf_sz = buf_sz + 64;
+                if (g_pdh_buf) {
+                    buf_sz = g_pdh_buf_sz;
+                    st = g_pfn_pdh_array(g_pdh_gpu_counter, 0x00000200,
+                                         &buf_sz, &count, (PDH_FMT_ITEM_A_T *)g_pdh_buf);
+                }
+            }
+            if (st == 0 && g_pdh_buf && count > 0) {
+                PDH_FMT_ITEM_A_T *items = (PDH_FMT_ITEM_A_T *)g_pdh_buf;
+                double sum = 0.0;
+                for (DWORD i = 0; i < count; i++) {
+                    if (items[i].FmtValue.CStatus == 0 || items[i].FmtValue.CStatus == 1) {
+                        double v = items[i].FmtValue.doubleValue;
+                        if (v > 0.0 && v <= 100.0) sum += v;
+                    }
+                }
+                int gpct = (int)(sum + 0.5);
+                if (gpct > 100) gpct = 100;
+                if (gpct < 0) gpct = 0;
+                g_gpu_cur = gpct;
+            }
+        }
+    }
+}
+
+static int draw_wtext(HDC hdc, int x, int y, int h, HFONT font, COLORREF color, const wchar_t *text) {
+    if (!text || !*text) return x;
+    SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    int len = (int)wcslen(text);
+    SIZE sz = {0};
+    GetTextExtentPoint32W(hdc, text, len, &sz);
+    int ty = y + (h - sz.cy) / 2;
+    TextOutW(hdc, x, ty, text, len);
+    return x + sz.cx;
+}
+
+static int measure_wtext(HDC hdc, HFONT font, const wchar_t *text) {
+    if (!text || !*text) return 0;
+    SelectObject(hdc, font);
+    SIZE sz = {0};
+    GetTextExtentPoint32W(hdc, text, (int)wcslen(text), &sz);
+    return sz.cx;
+}
+
+static void render_steam_overlay(HWND hwnd, HDC dst_dc) {
+    /* Snapshot shared FPS data */
+    int fps_cur, fps_min, fps_max, hist_n, hist_pos;
+    float fhist[FPS_HIST_LEN];
+    float mhist[FPS_HIST_LEN];
+    if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
+    fps_cur = g_fps_cur;
+    fps_min = g_fps_min_recent;
+    fps_max = g_fps_max_recent;
+    hist_n = g_fps_hist_count;
+    hist_pos = g_fps_hist_pos;
+    memcpy(fhist, g_fps_hist, sizeof(fhist));
+    memcpy(mhist, g_ms_hist, sizeof(mhist));
+    if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
+
+    wchar_t w_fps_val[16], w_fps_min[16], w_fps_max[16];
+    wchar_t w_gtop[12], w_gbot[12];
+    wchar_t w_cpu_cur[16], w_cpu_pk[16], w_ghz[24], w_gpu[16];
+
+    if (fps_cur > 0) {
+        swprintf(w_fps_val, 16, L" %d ", fps_cur);
+        swprintf(w_fps_min, 16, L"\u2193%d ", fps_min);
+        swprintf(w_fps_max, 16, L"\u2191%d", fps_max);
+    } else {
+        wcscpy(w_fps_val, L" -- ");
+        wcscpy(w_fps_min, L"\u2193-- ");
+        wcscpy(w_fps_max, L"\u2191--");
+    }
+
+    int g_max = 0, g_min = 9999;
+    for (int i = 0; i < hist_n; i++) {
+        int fv = (int)(fhist[i] + 0.5f);
+        if (fv > g_max) g_max = fv;
+        if (fv < g_min) g_min = fv;
+    }
+    if (hist_n == 0 || g_max <= 0) {
+        g_max = (fps_cur > 0) ? fps_cur : 60;
+        g_min = 0;
+    }
+    if (g_min > g_max) g_min = g_max;
+    swprintf(w_gtop, 12, L"%d", g_max);
+    swprintf(w_gbot, 12, L"%d", g_min);
+
+    swprintf(w_cpu_cur, 16, L" %d%%", g_cpu_cur);
+    swprintf(w_cpu_pk, 16, L"/\u2191%d%%", g_cpu_peak);
+    if (g_cpu_ghz_cur > 0.05) {
+        swprintf(w_ghz, 24, L"  %.2f/\u2191%.2f ", g_cpu_ghz_cur, g_cpu_ghz_peak);
+    } else {
+        w_ghz[0] = L'\0';
+    }
+    if (g_gpu_cur >= 0) {
+        swprintf(w_gpu, 16, L" %d%%", g_gpu_cur);
+    } else {
+        wcscpy(w_gpu, L" --");
+    }
+
+    /* Colors matching Steam Performance Monitor overlay */
+    const COLORREF col_bg      = RGB(12, 13, 16);
+    const COLORREF col_fps_lbl = RGB(214, 128, 122);
+    const COLORREF col_fps_min = RGB(214, 128, 122);
+    const COLORREF col_fps_max = RGB(196, 204, 198);
+    const COLORREF col_val     = RGB(236, 240, 244);
+    const COLORREF col_dim     = RGB(182, 190, 196);
+    const COLORREF col_div     = RGB(82, 90, 98);
+    const COLORREF col_cpu_lbl = RGB(228, 214, 140);
+    const COLORREF col_gpu_lbl = RGB(124, 202, 124);
+    const COLORREF col_gr_ok   = RGB(74, 198, 88);
+    const COLORREF col_gr_drop = RGB(198, 80, 72);
+    const COLORREF col_gr_txt  = RGB(88, 212, 102);
+
+    const int H = 24;
+    const int graph_w = FPS_HIST_LEN;
+    const int pad_x = 7;
+
+    /* Measure total width using a temp memory DC */
+    HDC mem_dc = CreateCompatibleDC(dst_dc);
+    int total_w = pad_x;
+    total_w += measure_wtext(mem_dc, g_ov_font_bold, L"FPS");
+    total_w += measure_wtext(mem_dc, g_ov_font_reg, w_fps_val);
+    total_w += measure_wtext(mem_dc, g_ov_font_reg, w_fps_min);
+    total_w += measure_wtext(mem_dc, g_ov_font_reg, w_fps_max);
+    total_w += 13; /* divider */
+    total_w += graph_w + 3;
+    int gw_num = measure_wtext(mem_dc, g_ov_font_tiny, w_gtop);
+    int gw_bot = measure_wtext(mem_dc, g_ov_font_tiny, w_gbot);
+    if (gw_bot > gw_num) gw_num = gw_bot;
+    total_w += gw_num;
+    total_w += 13; /* divider */
+    total_w += measure_wtext(mem_dc, g_ov_font_bold, L"CPU");
+    total_w += measure_wtext(mem_dc, g_ov_font_reg, w_cpu_cur);
+    total_w += measure_wtext(mem_dc, g_ov_font_reg, w_cpu_pk);
+    if (w_ghz[0]) {
+        total_w += measure_wtext(mem_dc, g_ov_font_reg, w_ghz);
+        total_w += measure_wtext(mem_dc, g_ov_font_unit, L"GHz");
+    }
+    total_w += 13; /* divider */
+    total_w += measure_wtext(mem_dc, g_ov_font_bold, L"GPU");
+    total_w += measure_wtext(mem_dc, g_ov_font_reg, w_gpu);
+    total_w += pad_x;
+
+    RECT gr = {0};
+    get_game_screen_rect(&gr);
+    int target_ox = gr.left + 8;
+    int target_oy = gr.top + 6;
+    RECT wr;
+    GetWindowRect(hwnd, &wr);
+    if (wr.left != target_ox || wr.top != target_oy ||
+        (wr.right - wr.left) != total_w || (wr.bottom - wr.top) != H) {
+        SetWindowPos(hwnd, HWND_TOPMOST, target_ox, target_oy, total_w, H, SWP_NOACTIVATE);
+    }
+
+    HBITMAP bmp = CreateCompatibleBitmap(dst_dc, total_w, H);
+    HBITMAP old_bmp = (HBITMAP)SelectObject(mem_dc, bmp);
+
+    RECT rc = { 0, 0, total_w, H };
+    HBRUSH bg = CreateSolidBrush(col_bg);
+    FillRect(mem_dc, &rc, bg);
+    DeleteObject(bg);
+
+    SetBkMode(mem_dc, TRANSPARENT);
+
+    int x = pad_x;
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_bold, col_fps_lbl, L"FPS");
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_val, w_fps_val);
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_fps_min, w_fps_min);
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_fps_max, w_fps_max);
+
+    /* Divider 1 */
+    x += 6;
+    HPEN pen_div = CreatePen(PS_SOLID, 1, col_div);
+    HPEN old_pen = (HPEN)SelectObject(mem_dc, pen_div);
+    MoveToEx(mem_dc, x, 5, NULL);
+    LineTo(mem_dc, x, H - 5);
+    x += 7;
+
+    /* Mini graph (green avg FPS polyline + red min FPS polyline) */
+    int gy_top = 4;
+    int gy_bot = H - 4;
+    int gh = gy_bot - gy_top;
+    int gx0 = x;
+    if (hist_n > 0) {
+        float scale_max = (g_max > 10) ? (float)g_max * 1.08f : 60.0f;
+
+        HPEN pen_drop = CreatePen(PS_SOLID, 1, col_gr_drop);
+        HPEN pen_ok = CreatePen(PS_SOLID, 1, col_gr_ok);
+
+        /* Red min-FPS polyline (matches green line style, dips on every stutter) */
+        SelectObject(mem_dc, pen_drop);
+        for (int i = 0; i < hist_n; i++) {
+            int si = (hist_pos - hist_n + i + FPS_HIST_LEN) % FPS_HIST_LEN;
+            int px = gx0 + (graph_w - hist_n) + i;
+            float min_fps = (mhist[si] > 0.1f) ? (1000.0f / mhist[si]) : fhist[si];
+            if (min_fps > fhist[si]) min_fps = fhist[si];
+            float frac = min_fps / scale_max;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            int py = gy_bot - (int)(frac * (float)gh);
+            if (i == 0) MoveToEx(mem_dc, px, py, NULL);
+            else LineTo(mem_dc, px, py);
+        }
+
+        /* Green avg-FPS polyline */
+        SelectObject(mem_dc, pen_ok);
+        for (int i = 0; i < hist_n; i++) {
+            int si = (hist_pos - hist_n + i + FPS_HIST_LEN) % FPS_HIST_LEN;
+            int px = gx0 + (graph_w - hist_n) + i;
+            float frac = fhist[si] / scale_max;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            int py = gy_bot - (int)(frac * (float)gh);
+            if (i == 0) MoveToEx(mem_dc, px, py, NULL);
+            else LineTo(mem_dc, px, py);
+        }
+
+        SelectObject(mem_dc, pen_div);
+        DeleteObject(pen_drop);
+        DeleteObject(pen_ok);
+    }
+    x += graph_w + 3;
+
+    /* Stacked tiny green graph max/min numbers */
+    SelectObject(mem_dc, g_ov_font_tiny);
+    SetTextColor(mem_dc, col_gr_txt);
+    TextOutW(mem_dc, x, 3, w_gtop, (int)wcslen(w_gtop));
+    TextOutW(mem_dc, x, 12, w_gbot, (int)wcslen(w_gbot));
+    x += gw_num;
+
+    /* Divider 2 */
+    x += 6;
+    SelectObject(mem_dc, pen_div);
+    MoveToEx(mem_dc, x, 5, NULL);
+    LineTo(mem_dc, x, H - 5);
+    x += 7;
+
+    /* CPU section */
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_bold, col_cpu_lbl, L"CPU");
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_val, w_cpu_cur);
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_dim, w_cpu_pk);
+    if (w_ghz[0]) {
+        x = draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_val, w_ghz);
+        x = draw_wtext(mem_dc, x, 1, H, g_ov_font_unit, col_dim, L"GHz");
+    }
+
+    /* Divider 3 */
+    x += 6;
+    SelectObject(mem_dc, pen_div);
+    MoveToEx(mem_dc, x, 5, NULL);
+    LineTo(mem_dc, x, H - 5);
+    x += 7;
+
+    /* GPU section */
+    x = draw_wtext(mem_dc, x, 0, H, g_ov_font_bold, col_gpu_lbl, L"GPU");
+    draw_wtext(mem_dc, x, 0, H, g_ov_font_reg, col_val, w_gpu);
+
+    SelectObject(mem_dc, old_pen);
+    DeleteObject(pen_div);
+
+    BitBlt(dst_dc, 0, 0, total_w, H, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
+static int g_fps_timer_tick = 0;
+
+static void update_fps_overlay_visibility(HWND hwnd) {
+    if (!hwnd) return;
+    int should_show = (g_cfg.show_fps && is_game_focused());
+    int visible = IsWindowVisible(hwnd) != 0;
+    if (should_show && !visible) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(hwnd, NULL, FALSE);
+    } else if (!should_show && visible) {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
 static LRESULT CALLBACK fps_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_CREATE:
+        SetTimer(hwnd, 2, 120, NULL);
+        return 0;
+    case WM_TIMER:
+        if (wParam == 2) {
+            update_fps_overlay_visibility(hwnd);
+            g_fps_timer_tick++;
+            if (g_fps_timer_tick >= 4) { /* ~480ms telemetry refresh */
+                g_fps_timer_tick = 0;
+                if (g_cfg.show_fps && is_game_focused()) {
+                    sample_telemetry();
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+        }
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-
-        HBRUSH bg = CreateSolidBrush(RGB(14, 18, 26));
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg);
-
-        HBRUSH border = CreateSolidBrush(RGB(60, 75, 95));
-        FrameRect(hdc, &rc, border);
-        DeleteObject(border);
-
-        SetBkMode(hdc, TRANSPARENT);
-        LONG st = g_fps_color_state;
-        COLORREF col = (st == 2) ? RGB(110, 255, 140)
-                     : (st == 1) ? RGB(255, 220, 90)
-                                 : RGB(255, 110, 110);
-        SetTextColor(hdc, col);
-        if (g_osd_font) SelectObject(hdc, g_osd_font);
-
-        char text[48];
-        if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
-        strncpy(text, g_fps_text, sizeof(text) - 1);
-        text[sizeof(text) - 1] = '\0';
-        if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
-
-        RECT tr = rc;
-        tr.left += 8;
-        tr.right -= 8;
-        DrawTextA(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        render_steam_overlay(hwnd, hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_APP + 2:
-        InvalidateRect(hwnd, NULL, FALSE);
+        if (g_cfg.show_fps && is_game_focused()) {
+            update_fps_overlay_visibility(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_APP + 3:
+        update_fps_overlay_visibility(hwnd);
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -698,7 +1299,27 @@ static DWORD WINAPI osd_thread(LPVOID lpParam) {
     HINSTANCE hInst = GetModuleHandleA(NULL);
 
     g_osd_font = CreateFontA(
-        -15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        -14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+
+    g_ov_font_reg = CreateFontA(
+        -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+
+    g_ov_font_bold = CreateFontA(
+        -13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+
+    g_ov_font_tiny = CreateFontA(
+        -8, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+
+    g_ov_font_unit = CreateFontA(
+        -9, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
 
@@ -713,7 +1334,7 @@ static DWORD WINAPI osd_thread(LPVOID lpParam) {
         g_osd_hwnd = CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
             wc.lpszClassName, "ChuniPerfOSD", WS_POPUP,
-            12, g_cfg.show_fps ? 46 : 12, 480, 38, NULL, NULL, hInst, NULL);
+            0, 0, 260, 26, NULL, NULL, hInst, NULL);
 
         if (g_osd_hwnd) {
             SetLayeredWindowAttributes(g_osd_hwnd, 0, 225, LWA_ALPHA);
@@ -723,7 +1344,10 @@ static DWORD WINAPI osd_thread(LPVOID lpParam) {
         }
     }
 
-    if (g_cfg.show_fps) {
+    if (g_cfg.show_fps || g_cfg.hotkeys) {
+        init_telemetry();
+        sample_telemetry();
+
         WNDCLASSEXA fwc = {0};
         fwc.cbSize = sizeof(fwc);
         fwc.lpfnWndProc = fps_wndproc;
@@ -734,12 +1358,11 @@ static DWORD WINAPI osd_thread(LPVOID lpParam) {
         g_fps_hwnd = CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
             fwc.lpszClassName, "ChuniPerfFPS", WS_POPUP,
-            12, 12, 165, 28, NULL, NULL, hInst, NULL);
+            8, 6, 380, 24, NULL, NULL, hInst, NULL);
 
         if (g_fps_hwnd) {
             SetLayeredWindowAttributes(g_fps_hwnd, 0, 215, LWA_ALPHA);
-            ShowWindow(g_fps_hwnd, SW_SHOWNOACTIVATE);
-            UpdateWindow(g_fps_hwnd);
+            update_fps_overlay_visibility(g_fps_hwnd);
         }
     }
 
@@ -1331,15 +1954,28 @@ static HRESULT STDMETHODCALLTYPE hook_DrawIndexedPrimitiveUP(
 
 static void handle_hotkeys(void) {
     if (!g_cfg.hotkeys) return;
+    if (!is_game_focused()) {
+        g_prev_f6 = 0; g_prev_f7 = 0; g_prev_f8 = 0; g_prev_f9 = 0; g_prev_f10 = 0;
+        return;
+    }
+    int f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
     int f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
     int f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
     int f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     int f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
 
+    if (f6 && !g_prev_f6) {
+        g_cfg.show_fps = !g_cfg.show_fps;
+        if (g_fps_hwnd && IsWindow(g_fps_hwnd)) {
+            PostMessageA(g_fps_hwnd, WM_APP + 3, 0, 0);
+        }
+        log_file_only("F6 pressed: show_fps=%d", g_cfg.show_fps);
+        osd_show("[F6] FPS Overlay: %s", g_cfg.show_fps ? "ON" : "OFF");
+    }
     if (f7 && !g_prev_f7) {
         g_cfg.skip_3d_min_prims = (g_cfg.skip_3d_min_prims > 0) ? 0 : 500;
         log_file_only("F7 pressed: skip_3d_min_prims=%d", g_cfg.skip_3d_min_prims);
-        osd_show("[F7] 3D BG Filter (>=500 prims): %s",
+        osd_show("[F7] 3D BG Filter: %s",
                  (g_cfg.skip_3d_min_prims > 0) ? "DISABLED (BG OFF)" : "ENABLED (BG ON)");
     }
     if (f9 && !g_prev_f9) {
@@ -1355,7 +1991,7 @@ static void handle_hotkeys(void) {
     if (f10 && !g_prev_f10) {
         g_cfg.skip_small_rt = !g_cfg.skip_small_rt;
         log_file_only("F10 pressed: skip_small_rt=%d", g_cfg.skip_small_rt);
-        osd_show("[F10] Bloom/Small RT: %s",
+        osd_show("[F10] Bloom / Small RT: %s",
                  g_cfg.skip_small_rt ? "DISABLED" : "ENABLED");
     }
     if (f8 && !g_prev_f8) {
@@ -1363,9 +1999,10 @@ static void handle_hotkeys(void) {
         g_cfg.skip_additive = 0;
         g_cfg.skip_3d_min_prims = 0;
         log_file_only("F8 pressed: reset all filters to 0");
-        osd_show("[F8] Reset: BG=ON, Bloom=ON, Hold/Slide=ON");
+        osd_show("[F8] Reset: BG=ON  Bloom=ON  Hold/Slide=ON");
     }
 
+    g_prev_f6 = f6;
     g_prev_f7 = f7;
     g_prev_f8 = f8;
     g_prev_f9 = f9;
@@ -1412,19 +2049,44 @@ static HRESULT STDMETHODCALLTYPE hook_Present(
         frame_ms = (double)(now.QuadPart - g_last_present.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart;
         if (g_cfg.show_fps && frame_ms > 0.0 && frame_ms < 2000.0) {
             g_fps_disp_sum += frame_ms;
+            if (frame_ms < g_fps_disp_min_ms) g_fps_disp_min_ms = frame_ms;
+            if (frame_ms > g_fps_disp_max_ms) g_fps_disp_max_ms = frame_ms;
             g_fps_disp_count++;
             DWORD tick = GetTickCount();
-            if (tick - g_fps_last_update >= 350 && g_fps_disp_count > 0) {
-                double avg = g_fps_disp_sum / (double)g_fps_disp_count;
-                double fps = (avg > 0.0) ? (1000.0 / avg) : 0.0;
-                g_fps_color_state = (fps >= 55.0) ? 2 : (fps >= 40.0 ? 1 : 0);
+            if (tick - g_fps_last_update >= 250 && g_fps_disp_count > 0) {
+                double avg_ms = g_fps_disp_sum / (double)g_fps_disp_count;
+                double cur_fps = (avg_ms > 0.0) ? (1000.0 / avg_ms) : 0.0;
+                double win_min_fps = (g_fps_disp_max_ms > 0.0) ? (1000.0 / g_fps_disp_max_ms) : 0.0;
+                double win_max_fps = (g_fps_disp_min_ms >= 2.0) ? (1000.0 / g_fps_disp_min_ms) : cur_fps;
+                double fps_cap_ceil = (g_cfg.max_fps > 0) ? (double)g_cfg.max_fps * 1.15 : 500.0;
+                if (win_max_fps > fps_cap_ceil) win_max_fps = fps_cap_ceil;
+                if (win_max_fps > 999.0) win_max_fps = 999.0;
+
                 if (g_osd_cs_init) EnterCriticalSection(&g_osd_cs);
-                snprintf(g_fps_text, sizeof(g_fps_text), "FPS: %.1f (%.1fms)", fps, avg);
+                g_fps_cur = (int)(cur_fps + 0.5);
+                g_fps_hist[g_fps_hist_pos] = (float)cur_fps;
+                g_ms_hist[g_fps_hist_pos] = (float)g_fps_disp_max_ms;
+                g_fps_hist_pos = (g_fps_hist_pos + 1) % FPS_HIST_LEN;
+                if (g_fps_hist_count < FPS_HIST_LEN) g_fps_hist_count++;
+
+                /* Rolling min/max across graph window */
+                int rmin = (int)(win_min_fps + 0.5);
+                int rmax = (int)(win_max_fps + 0.5);
+                for (int i = 0; i < g_fps_hist_count; i++) {
+                    int v = (int)(g_fps_hist[i] + 0.5f);
+                    if (v > 0 && v < rmin) rmin = v;
+                    if (v > rmax) rmax = v;
+                }
+                g_fps_min_recent = (rmin > 0) ? rmin : 0;
+                g_fps_max_recent = (rmax > 0) ? rmax : g_fps_cur;
                 if (g_osd_cs_init) LeaveCriticalSection(&g_osd_cs);
+
                 if (g_fps_hwnd && IsWindow(g_fps_hwnd)) {
                     PostMessageA(g_fps_hwnd, WM_APP + 2, 0, 0);
                 }
                 g_fps_disp_sum = 0.0;
+                g_fps_disp_min_ms = 9999.0;
+                g_fps_disp_max_ms = 0.0;
                 g_fps_disp_count = 0;
                 g_fps_last_update = tick;
             }
