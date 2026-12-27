@@ -334,10 +334,113 @@ static void parse_hash_list(const char *str, uint32_t *out_arr, int *out_count) 
     }
 }
 
+static void write_default_ini(const char *ini_path) {
+    static const char *default_ini =
+        "[display]\r\n"
+        "; 1 = enable patch, 0 = disable\r\n"
+        "enable=1\r\n"
+        "\r\n"
+        "; Window/display resolution on screen (0 = auto detect current monitor resolution)\r\n"
+        "width=0\r\n"
+        "height=0\r\n"
+        "\r\n"
+        "; Internal D3D9 render resolution when native_res=1 (0 = match window size)\r\n"
+        "; Example: keep width=0, height=0 to fill 1366x768, and set render_width=960, render_height=540\r\n"
+        "; (or 1280x720 / 1024x576) for a huge FPS boost while still filling the full screen!\r\n"
+        "render_width=0\r\n"
+        "render_height=0\r\n"
+        "\r\n"
+        "; fit     = keep 16:9 aspect ratio, centered (recommended)\r\n"
+        "; stretch = stretch to fill screen\r\n"
+        "aspect=fit\r\n"
+        "\r\n"
+        "; 1 = only downscale if screen < 1080p\r\n"
+        "only_downscale=1\r\n"
+        "\r\n"
+        "; 1 = borderless window\r\n"
+        "borderless=1\r\n"
+        "\r\n"
+        "; 0 = render internally at 1920x1080 and downscale via Present() (safe)\r\n"
+        "; 1 = EXPERIMENTAL: render natively at screen resolution (scales RTs/DS/VP/Scissor)\r\n"
+        "native_res=0\r\n"
+        "\r\n"
+        "; 1 = write chuni_perf.log\r\n"
+        "log=1\r\n"
+        "\r\n"
+        "[perf]\r\n"
+        "; 1 = disable Anti-Aliasing & lower Anisotropic Filtering (safe for Intel HD 5500)\r\n"
+        "low_quality=1\r\n"
+        "\r\n"
+        "; 1 = skip draw calls into smaller non-screen RTs (bloom/blur/glow)\r\n"
+        "; Live toggle: F10 (F8 to reset)\r\n"
+        "skip_small_rt=1\r\n"
+        "\r\n"
+        "; 1 = disable VSync (prevents dropping to 30 FPS when frame > 16.7ms)\r\n"
+        "vsync_off=1\r\n"
+        "\r\n"
+        "; 1 = downgrade HDR RenderTargets (A16B16G16R16F) to SDR (A8R8G8B8)\r\n"
+        "force_sdr_rt=1\r\n"
+        "\r\n"
+        "; 0 = keep slide ribbons & yellow hold notes clearly visible!\r\n"
+        "skip_additive=0\r\n"
+        "\r\n"
+        "; >0 = skip big ADD particle bursts >= N prims (kills gold note burst 0xC21A5281 prims=50)\r\n"
+        "; Always protects 0x2C2FC540 (slide ribbons & yellow hold note body). Set 0 to disable.\r\n"
+        "skip_add_min_prims=16\r\n"
+        "\r\n"
+        "; >0 = auto-skip heavy 3D stage/BG draws (>= N prims, non-ADD) across ALL songs!\r\n"
+        "; Keeps all notes, yellow hold notes, slide ribbons, and 2D UI intact.\r\n"
+        "; Live toggle: F7\r\n"
+        "skip_3d_min_prims=500\r\n"
+        "\r\n"
+        "; 1 = raise chusanApp.exe CPU priority to HIGH (reduces micro-stutters on 2-core CPUs)\r\n"
+        "high_priority=1\r\n"
+        "\r\n"
+        "; 1 = log PERF FPS lines to chuni_perf.log (set 0 when done benchmarking)\r\n"
+        "perf_log=1\r\n"
+        "\r\n"
+        "; 1 = show compact FPS counter overlay in top-left corner\r\n"
+        "show_fps=1\r\n"
+        "\r\n"
+        "; Custom FPS cap (0 = unlimited, or e.g. 60 / 75 / 90 / 120 / 144)\r\n"
+        "; When >60 or 0: auto-disables VSync and spoofs adapter/EnumDisplaySettingsA refresh rate\r\n"
+        "; so >60 FPS works even on 60Hz monitors!\r\n"
+        ";\r\n"
+        "; --- IMPORTANT NOTES FOR 120 FPS ON 60Hz MONITORS ---\r\n"
+        "; 1) Run launch.bat / launch_fast.bat as ADMINISTRATOR (fixes ERROR 4105 from amdaemon.exe).\r\n"
+        "; 2) In segatools.ini, set BOTH dipsw2=0 (120FPS) AND dipsw3=0 (SP).\r\n"
+        ";    (dipsw2=0 + dipsw3=1 CVT will crash / Error 3401!)\r\n"
+        "; 3) In config_sp.json, set \"emoney\": { \"enable\": false } and \"high_baudrate\": false if needed.\r\n"
+        "; 4) Keep max_fps=120 (do NOT uncap on 60Hz or the game may run at double speed).\r\n"
+        "; 5) To revert to standard 60 FPS CVT mode: set dipsw2=1, dipsw3=1 in segatools.ini and max_fps=60.\r\n"
+        "max_fps=120\r\n"
+        "\r\n"
+        "; 1 = enable live hotkeys + English OSD toast:\r\n"
+        ";     F7  = toggle 3D BG filter (skip_3d_min_prims)\r\n"
+        ";     F8  = reset BG, Bloom, and Hold/Slide to ON\r\n"
+        ";     F9  = 3-second Peak-Frame scan -> chuni_passes.log (shows Blend + PS_Hash)\r\n"
+        ";     F10 = toggle Bloom/Small RT\r\n"
+        "hotkeys=1\r\n"
+        "\r\n"
+        "; Skip heavy 3D stage shaders + heavy 3.3KB Result Screen shader (0x47C9F13A)\r\n"
+        "skip_ps_hashes=0x3EA7547A,0xBC016E89,0xF4FBA3F2,0x46056D71,0x52AB1A09,0x750446FF,0x47C9F13A,0xFDC8633A,0xA1A378F4,0xE7D50BF1,0x72E14F77\r\n"
+        "\r\n"
+        "; Skip ONLY additive draws for specific shader hashes (keeps slide ribbons & yellow hold notes visible!)\r\n"
+        "skip_add_ps_hashes=0xF6FB0152\r\n";
+
+    FILE *f = fopen(ini_path, "wb");
+    if (f) {
+        fwrite(default_ini, 1, strlen(default_ini), f);
+        fclose(f);
+    }
+}
+
 static void load_config(void) {
     char ini_path[MAX_PATH + 32];
     snprintf(ini_path, sizeof(ini_path), "%schuni_perf.ini", g_base_dir);
-    if (GetFileAttributesA(ini_path) == INVALID_FILE_ATTRIBUTES) return;
+    if (GetFileAttributesA(ini_path) == INVALID_FILE_ATTRIBUTES) {
+        write_default_ini(ini_path);
+    }
 
     g_cfg.enable = GetPrivateProfileIntA("display", "enable", g_cfg.enable, ini_path);
     g_cfg.req_width = GetPrivateProfileIntA("display", "width", g_cfg.req_width, ini_path);
