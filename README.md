@@ -1,4 +1,4 @@
-# CHUNITHM Performance & Resolution Patch
+# CHUNITHM Performance & Resolution Patch (`chuni_perf_x86.dll`)
 
 A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`)** designed for sub-1080p monitors and low-end / integrated GPUs (e.g. `1366x768`, `1280x720`, Intel HD Graphics). Works without modifying `chusanApp.exe`.
 
@@ -13,17 +13,28 @@ A lightweight 32-bit (`x86`) Direct3D 9 hook DLL for **CHUNITHM (`chusanApp.exe`
   - `skip_ps_hashes` / `skip_add_ps_hashes`: Optional per-shader skip lists using bytecode FNV-1a hashes.
 - **Custom FPS Cap & >60 FPS on 60Hz Monitors (`max_fps`):** Uses a `timeBeginPeriod(1)` + QPC frame pacer, disables VSync when `max_fps > 60` or `0`, and spoofs `IDirect3D9` / `EnumDisplaySettingsA` refresh rates so 120 FPS mode works on 60Hz screens.
 - **CPU Priority Boost:** `high_priority=1` sets `chusanApp.exe` to `HIGH_PRIORITY_CLASS`.
+- **Zero-Setup Auto Config:** Automatically creates `chuni_perf.ini` with full commented defaults on first DLL injection — no installer script required.
 - **In-Game Overlays & Hotkeys:** Top-left color-coded FPS counter (`show_fps=1`) and click-through English OSD toast notifications for hotkeys (`hotkeys=1`).
 
 ## Installation
-1. Run `install.bat`:
+
+### Option 1: Direct DLL Injection (No `.bat` Installer Needed)
+1. Copy `chuni_perf_x86.dll` into your CHUNITHM `bin` folder (next to `chusanApp.exe`).
+2. Add `-k chuni_perf_x86.dll` **after** `-k chusanhook_x86.dll` in your launch command:
    ```bat
-   install.bat "path\to\chunithm\bin"
+   inject_x86 -w -k chusanhook_x86.dll -k chuni_perf_x86.dll chusanApp.exe
+   ```
+3. Launch the game **as Administrator**. `chuni_perf.ini` will be **automatically created** on first run.
+
+### Option 2: Automated Installer (`install.bat`)
+1. Run:
+   ```bat
+   install.bat "D:\CHUNITHM Mate\bin"
    ```
    This copies `chuni_perf_x86.dll` and `chuni_perf.ini` into your `bin` folder, backs up `launch.bat` to `launch.bat.bak`, and appends `-k chuni_perf_x86.dll` after `-k chusanhook_x86.dll`.
-2. Launch `launch.bat`.
+2. Launch `launch.bat` (or `launch_fast.bat`) **as Administrator**.
 
-*(Tip: For lowest micro-stutter, run `inject_x86 -w -k chusanhook_x86.dll -k chuni_perf_x86.dll chusanApp.exe` without the `-d` debugger flag.)*
+*(Tip: Using `-w` instead of `-d` in `inject_x86` avoids debugger pauses and reduces micro-stutter on low-end CPUs.)*
 
 ## Configuration (`chuni_perf.ini`)
 
