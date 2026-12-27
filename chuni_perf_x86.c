@@ -35,9 +35,11 @@ typedef struct {
     int high_priority;  /* 1 = raise process priority to HIGH_PRIORITY_CLASS */
     int perf_log;       /* 1 = log PERF FPS lines to chuni_perf.log */
     int show_fps;       /* 1 = show compact FPS counter overlay in top-left corner */
-    int max_fps;        /* 0 = unlimited, >0 = custom FPS cap (auto-disables VSync & spoofs 120Hz if >60) */
+    int max_fps;        /* auto = monitor refresh rate (60 on 60Hz, 120 on 120Hz), 0 = unlimited, >0 = explicit cap */
     int hotkeys;        /* 1 = enable F7/F8/F9/F10 */
 } Config;
+
+static int g_monitor_hz = 60;
 
 static Config g_cfg = {
     .enable = 1,
@@ -60,7 +62,7 @@ static Config g_cfg = {
     .high_priority = 1,
     .perf_log = 1,
     .show_fps = 1,
-    .max_fps = 120,
+    .max_fps = 60,
     .hotkeys = 1
 };
 
@@ -402,18 +404,19 @@ static void write_default_ini(const char *ini_path) {
         "; 1 = show compact FPS counter overlay in top-left corner\r\n"
         "show_fps=1\r\n"
         "\r\n"
-        "; Custom FPS cap (0 = unlimited, or e.g. 60 / 75 / 90 / 120 / 144)\r\n"
-        "; When >60 or 0: auto-disables VSync and spoofs adapter/EnumDisplaySettingsA refresh rate\r\n"
-        "; so >60 FPS works even on 60Hz monitors!\r\n"
+        "; FPS cap: auto = match monitor refresh rate (60 on 60Hz, 120 on 120Hz, fallback 60)\r\n"
+        ";          0    = unlimited\r\n"
+        ";          >0   = explicit FPS cap (e.g. 60 / 75 / 90 / 120 / 144)\r\n"
+        "; When set higher than your monitor Hz (or 0): auto-disables VSync and spoofs refresh rate.\r\n"
         ";\r\n"
-        "; --- IMPORTANT NOTES FOR 120 FPS ON 60Hz MONITORS ---\r\n"
-        "; 1) Run launch.bat / launch_fast.bat as ADMINISTRATOR (fixes ERROR 4105 from amdaemon.exe).\r\n"
-        "; 2) In segatools.ini, set BOTH dipsw2=0 (120FPS) AND dipsw3=0 (SP).\r\n"
+        "; --- NOTES FOR 120 FPS ON 60Hz MONITORS ---\r\n"
+        "; 1) In segatools.ini, set BOTH dipsw2=0 (120FPS) AND dipsw3=0 (SP).\r\n"
         ";    (dipsw2=0 + dipsw3=1 CVT will crash / Error 3401!)\r\n"
-        "; 3) In config_sp.json, set \"emoney\": { \"enable\": false } and \"high_baudrate\": false if needed.\r\n"
+        "; 2) In config_sp.json, set \"emoney\": { \"enable\": false } and \"high_baudrate\": false if needed.\r\n"
+        "; 3) Only if you hit ERROR 4105 from amdaemon.exe in 120 FPS SP mode, run the launcher as Administrator.\r\n"
         "; 4) Keep max_fps=120 (do NOT uncap on 60Hz or the game may run at double speed).\r\n"
-        "; 5) To revert to standard 60 FPS CVT mode: set dipsw2=1, dipsw3=1 in segatools.ini and max_fps=60.\r\n"
-        "max_fps=120\r\n"
+        "; 5) To revert to standard 60 FPS CVT mode: set dipsw2=1, dipsw3=1 in segatools.ini and max_fps=60 (or auto).\r\n"
+        "max_fps=auto\r\n"
         "\r\n"
         "; 1 = enable live hotkeys + English OSD toast:\r\n"
         ";     F7  = toggle 3D BG filter (skip_3d_min_prims)\r\n"
@@ -435,7 +438,28 @@ static void write_default_ini(const char *ini_path) {
     }
 }
 
+static int get_monitor_refresh_rate(void) {
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32) {
+        typedef BOOL (WINAPI *PFN_EDS)(LPCSTR, DWORD, DEVMODEA *);
+        FARPROC p = GetProcAddress(u32, "EnumDisplaySettingsA");
+        if (p) {
+            PFN_EDS fn = (PFN_EDS)(void *)p;
+            DEVMODEA dm;
+            memset(&dm, 0, sizeof(dm));
+            dm.dmSize = sizeof(dm);
+            if (fn(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500) {
+                return (int)dm.dmDisplayFrequency;
+            }
+        }
+    }
+    return 60;
+}
+
 static void load_config(void) {
+    g_monitor_hz = get_monitor_refresh_rate();
+    g_cfg.max_fps = g_monitor_hz;
+
     char ini_path[MAX_PATH + 32];
     snprintf(ini_path, sizeof(ini_path), "%schuni_perf.ini", g_base_dir);
     if (GetFileAttributesA(ini_path) == INVALID_FILE_ATTRIBUTES) {
@@ -466,7 +490,16 @@ static void load_config(void) {
     g_cfg.high_priority = GetPrivateProfileIntA("perf", "high_priority", g_cfg.high_priority, ini_path);
     g_cfg.perf_log = GetPrivateProfileIntA("perf", "perf_log", g_cfg.perf_log, ini_path);
     g_cfg.show_fps = GetPrivateProfileIntA("perf", "show_fps", g_cfg.show_fps, ini_path);
-    g_cfg.max_fps = GetPrivateProfileIntA("perf", "max_fps", g_cfg.max_fps, ini_path);
+
+    char fps_buf[32] = {0};
+    GetPrivateProfileStringA("perf", "max_fps", "auto", fps_buf, sizeof(fps_buf), ini_path);
+    if (fps_buf[0] == '\0' || _stricmp(fps_buf, "auto") == 0) {
+        g_cfg.max_fps = g_monitor_hz;
+    } else {
+        int val = atoi(fps_buf);
+        g_cfg.max_fps = (val < 0) ? g_monitor_hz : val;
+    }
+
     g_cfg.hotkeys = GetPrivateProfileIntA("perf", "hotkeys", g_cfg.hotkeys, ini_path);
 
     char hash_buf[1024] = {0};
@@ -1635,8 +1668,8 @@ static HRESULT STDMETHODCALLTYPE hook_CreateDevice(
 }
 
 static UINT get_spoof_hz(void) {
-    if (g_cfg.max_fps > 60) return (UINT)g_cfg.max_fps;
-    if (g_cfg.max_fps == 0) return 120;
+    if (g_cfg.max_fps > g_monitor_hz && g_cfg.max_fps > 60) return (UINT)g_cfg.max_fps;
+    if (g_cfg.max_fps == 0 && g_monitor_hz < 120) return 120;
     return 0;
 }
 
@@ -1811,8 +1844,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
         }
 
-        log_msg("Loaded into PID=%lu (low_q=%d small_rt=%d sdr=%d add=%d prio=%d skip_ps=%d skip_add_ps=%d)",
-                (unsigned long)GetCurrentProcessId(),
+        log_msg("Loaded into PID=%lu (monitor=%dHz max_fps=%d low_q=%d small_rt=%d sdr=%d add=%d prio=%d skip_ps=%d skip_add_ps=%d)",
+                (unsigned long)GetCurrentProcessId(), g_monitor_hz, g_cfg.max_fps,
                 g_cfg.low_quality, g_cfg.skip_small_rt, g_cfg.force_sdr_rt,
                 g_cfg.skip_additive, g_cfg.high_priority, g_skip_ps_count, g_skip_add_ps_count);
 
